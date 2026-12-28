@@ -67,6 +67,13 @@
     <a href="/" class="btn btn-secondary">New Game</a>
   </section>
 
+  <section id="screen-error" class="screen">
+    <div class="eyebrow">ROOM STATUS</div>
+    <h2 class="final-title">Game ended</h2>
+    <p class="waiting-text" id="game-error-message" role="alert">This game is no longer available.</p>
+    <a href="/" class="btn btn-primary">Return home</a>
+  </section>
+
   <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
   <script src="{{ url_for('static', filename='js/host.js') }}"></script>
 </body>
