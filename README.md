@@ -1,5 +1,7 @@
 # ◆ QuizArena
 
+[![Automated verification](https://github.com/Ahmed-Mohamed-610/quizarena/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Ahmed-Mohamed-610/quizarena/actions/workflows/tests.yml)
+
 **A real-time, room-based multiplayer trivia game** · Python · Flask · Socket.IO · JavaScript · SQLite
 
 QuizArena began as a CS50-style coursework project: a shared host display shows live questions, while players join from their own browsers and compete for speed-weighted points. This portfolio revision strengthens the original implementation with server-authoritative rounds, access control, reconnection support, mobile answer controls and regression tests.
