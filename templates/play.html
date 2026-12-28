@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuizArena — Play</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="stage player" data-room="{{ room_code }}" data-nickname="{{ nickname }}">
+  <header class="arena-header"><a href="/" aria-label="QuizArena home">◆ QuizArena <small>PLAYER</small></a><span id="connection-status" role="status">Connecting…</span></header>
+  <div id="event-error" role="alert" class="live-error"></div>
+  <section id="screen-waiting" class="screen active">
+    <div class="player-name-badge">{{ nickname }}</div>
+    <div class="pulse-dot"></div>
+    <p class="waiting-text">Waiting for the host to start the game…</p>
+  </section>
+
+  <section id="screen-question" class="screen">
+    <div class="q-head"><span id="p-progress"></span><span id="p-timer" class="timer-count">00</span></div>
+    <h2 id="p-question" class="p-question"></h2>
+    <div id="p-feedback" class="feedback"></div>
+    <div class="answer-grid">
+      <button id="btn-a" data-option="a" class="answer-btn answer-a"><span class="answer-symbol">&#9650; A</span><span class="answer-text"></span></button>
+      <button id="btn-b" data-option="b" class="answer-btn answer-b"><span class="answer-symbol">&#9670; B</span><span class="answer-text"></span></button>
+      <button id="btn-c" data-option="c" class="answer-btn answer-c"><span class="answer-symbol">&#9632; C</span><span class="answer-text"></span></button>
+      <button id="btn-d" data-option="d" class="answer-btn answer-d"><span class="answer-symbol">&#9679; D</span><span class="answer-text"></span></button>
+    </div>
+  </section>
+
+  <section id="screen-answered" class="screen">
+    <div class="pulse-dot"></div>
+    <p class="waiting-text">Answer recorded &#10003;</p>
+  </section>
+
+  <section id="screen-final" class="screen">
+    <h2 class="final-title">Game Over</h2>
+    <div class="final-rank" id="final-rank">-</div>
+    <div class="final-score-label">Your score</div>
+    <div class="final-score" id="final-score">0</div>
+    <a href="/" class="btn btn-secondary">Back home</a>
+  </section>
+
+  <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/play.js') }}"></script>
+</body>
+</html>

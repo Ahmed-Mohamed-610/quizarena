@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hall of Fame — QuizArena</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="landing">
+  <main class="landing-card">
+    <div class="brand">
+      <span class="brand-mark">&#127942;</span>
+      <h1>Hall of Fame</h1>
+    </div>
+    <div class="hof-list">
+      {% for row in top %}
+      <div class="hof-row">
+        <span class="hof-rank">{{ loop.index }}</span>
+        <span class="hof-name">{{ row['nickname'] }}</span>
+        <span class="hof-score">{{ row['score'] }}</span>
+      </div>
+      {% else %}
+      <p class="tagline">No games played yet — be the first!</p>
+      {% endfor %}
+    </div>
+    <a href="/" class="btn btn-secondary">Back</a>
+  </main>
+</body>
+</html>

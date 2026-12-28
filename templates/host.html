@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuizArena — Host</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="stage" data-room="{{ room_code }}">
+  <header class="arena-header"><a href="/" aria-label="QuizArena home">◆ QuizArena <small>HOST</small></a><span id="connection-status" role="status">Connecting…</span></header>
+  <div id="event-error" role="alert" class="live-error"></div>
+  <canvas id="confetti-canvas"></canvas>
+
+  <section id="screen-lobby" class="screen active">
+    <div class="eyebrow">LIVE ROOM</div>
+    <div class="lobby-code-label">Room code · Share with players</div>
+    <div class="lobby-code">{{ room_code }}</div>
+    <button class="btn btn-secondary" id="copy-code">Copy room code</button>
+    <div class="lobby-players">
+      <div class="lobby-players-head">Players joined (<span id="player-count">0</span>)</div>
+      <div id="player-list" class="player-list"></div>
+    </div>
+    <p class="waiting-text">Players join on a separate browser or phone.</p>
+    <button id="start-btn" class="btn btn-primary btn-large" disabled>Start Game</button>
+  </section>
+
+  <section id="screen-question" class="screen">
+    <div class="q-head">
+      <span id="q-progress"></span>
+      <span id="q-category" class="q-category"></span>
+      <span id="timer-count" class="timer-count"></span>
+    </div>
+    <div class="timer-track"><div id="timer-bar" class="timer-bar"></div></div>
+    <h2 id="q-text" class="q-text"></h2>
+    <div class="options-grid">
+      <div id="opt-a" class="option option-a"><span class="opt-shape">&#9650;</span><span class="opt-text"></span></div>
+      <div id="opt-b" class="option option-b"><span class="opt-shape">&#9670;</span><span class="opt-text"></span></div>
+      <div id="opt-c" class="option option-c"><span class="opt-shape">&#9632;</span><span class="opt-text"></span></div>
+      <div id="opt-d" class="option option-d"><span class="opt-shape">&#9679;</span><span class="opt-text"></span></div>
+    </div>
+  </section>
+
+  <section id="screen-leaderboard" class="screen">
+    <h2 class="lb-title">Current Standings</h2>
+    <div id="leaderboard-list" class="leaderboard-list"></div>
+  </section>
+
+  <section id="screen-final" class="screen">
+    <h2 class="final-title">Final Results &#127881;</h2>
+    <div class="podium">
+      <div id="podium-2" class="podium-slot podium-second">
+        <div class="podium-name">-</div>
+        <div class="podium-score">0</div>
+        <div class="podium-block">2</div>
+      </div>
+      <div id="podium-1" class="podium-slot podium-first">
+        <div class="podium-name">-</div>
+        <div class="podium-score">0</div>
+        <div class="podium-block">1</div>
+      </div>
+      <div id="podium-3" class="podium-slot podium-third">
+        <div class="podium-name">-</div>
+        <div class="podium-score">0</div>
+        <div class="podium-block">3</div>
+      </div>
+    </div>
+    <a href="/" class="btn btn-secondary">New Game</a>
+  </section>
+
+  <script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/host.js') }}"></script>
+</body>
+</html>
