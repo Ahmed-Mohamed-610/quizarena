@@ -1,4 +1,5 @@
 import time
+import sqlite3
 import pytest
 
 import app as qa
@@ -8,11 +9,13 @@ import app as qa
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(qa, "DB_PATH", tmp_path / "quiz.db")
     qa.rooms.clear()
+    qa.socket_scopes.clear()
     qa.app.config.update(TESTING=True)
     with qa.app.app_context():
         qa.init_db()
     yield
     qa.rooms.clear()
+    qa.socket_scopes.clear()
 
 
 def post(client, path, data=None):
@@ -206,3 +209,114 @@ def test_real_background_game_completes(monkeypatch):
     with qa.app.app_context():
         assert qa.get_db().execute("SELECT status FROM games").fetchone()[0] == "finished"
     assert b"Sample" in host.get("/hall-of-fame").data
+
+
+def test_non_ascii_csrf_is_forbidden_not_server_error():
+    client = qa.app.test_client()
+    client.get("/")
+    assert client.post("/create_room", data={"csrf_token": "é☃"}).status_code == 403
+
+
+def test_socket_can_bind_to_one_game_only():
+    host, code1 = create()
+    r = post(host, "/create_room")
+    code2 = r.location.rsplit("/", 1)[1]
+    hs1 = host_socket(host, code1)
+    hs1.get_received()
+    denied = hs1.emit("host_join", {"room_code": code2}, callback=True)
+    assert not denied["ok"]
+    hs2 = host_socket(host, code2)
+    hs2.get_received()
+    player(code2, "Room Two")
+    assert event(hs1, "player_list") is None
+    assert event(hs2, "player_list") == {"players": ["Room Two"]}
+
+
+def test_recycled_room_code_isolated_from_old_connections(monkeypatch):
+    host, code = create()
+    old = host_socket(host, code)
+    old.get_received()
+    qa.rooms[code]["touched"] = time.monotonic() - qa.ROOM_TTL - 1
+    # Creation prunes the expired room and unlocks the code for reuse.
+    monkeypatch.setattr(qa.secrets, "randbelow", lambda n: int(code))
+    new_host, code2 = create()
+    assert code2 == code
+    expired = event(old, "game_error")
+    assert expired and "expired" in expired["message"]
+    new = host_socket(new_host, code2)
+    new.get_received()
+    player(code2, "Fresh")
+    assert event(old, "player_list") is None
+    assert event(new, "player_list") == {"players": ["Fresh"]}
+
+
+def test_multiple_tabs_acknowledge_same_answer_immediately():
+    _, code = create()
+    client, first = player(code)
+    second = qa.socketio.test_client(qa.app, flask_test_client=client)
+    assert second.emit("player_join", {"room_code": code}, callback=True)["ok"]
+    first.get_received()
+    second.get_received()
+    room = qa.rooms[code]
+    round_open(room)
+    payload = {"room_code": code, "index": 1, "option": "a"}
+    assert first.emit("submit_answer", payload, callback=True)["ok"]
+    assert event(first, "answer_received") == {"index": 1}
+    assert event(second, "answer_received") == {"index": 1}
+    assert not second.emit("submit_answer", {**payload, "option": "b"}, callback=True)["ok"]
+    assert len(room["answers"]) == 1
+
+
+def test_failed_round_transaction_rolls_back_memory_and_database():
+    _, code = create()
+    _, first = player(code, "First")
+    _, second = player(code, "Second")
+    room = qa.rooms[code]
+    round_open(room)
+    correct = room["questions"][0]["correct_option"]
+    for p in [first, second]:
+        p.emit("submit_answer", {"room_code": code, "index": 1, "option": correct}, callback=True)
+    # Fail the second insertion, after the first player's score update would
+    # otherwise have succeeded. SQLite has to roll back the whole round.
+    with qa.app.app_context():
+        db = qa.get_db()
+        db.executescript("""CREATE TRIGGER reject_second BEFORE INSERT ON answers
+            WHEN (SELECT COUNT(*) FROM answers)=1
+            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;""")
+        with pytest.raises(sqlite3.IntegrityError):
+            qa.reveal_and_score(code, room)
+        assert db.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 0
+        assert [r[0] for r in db.execute("SELECT score FROM players")] == [0, 0]
+    assert all(p["score"] == 0 for p in room["players"].values())
+    assert room["phase"] == "question"
+    assert room["last_reveal"] is None
+    assert event(first, "reveal_answer") is None
+
+
+def test_background_persistence_failure_aborts_and_releases_room(monkeypatch):
+    monkeypatch.setattr(qa, "QUESTION_TIME", .08)
+    monkeypatch.setattr(qa, "REVEAL_TIME", .01)
+    monkeypatch.setattr(qa, "QUESTIONS_PER_GAME", 1)
+    host, code = create()
+    hs = host_socket(host, code)
+    _, ps = player(code)
+    with qa.app.app_context():
+        qa.get_db().executescript("""CREATE TRIGGER reject_scores BEFORE INSERT ON answers
+            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;""")
+    assert hs.emit("start_game", {"room_code": code}, callback=True)["ok"]
+    room = qa.rooms[code]
+    deadline = time.monotonic()+2
+    while time.monotonic()<deadline:
+        with qa.lock:
+            if room["status"] == "aborted":
+                break
+        time.sleep(.01)
+    assert room["status"] == room["phase"] == "aborted"
+    assert event(ps, "game_error") is not None
+    with qa.app.app_context():
+        assert qa.get_db().execute("SELECT status FROM games").fetchone()[0] == "aborted"
+        assert qa.get_db().execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 0
+    assert b"Sample" not in host.get("/hall-of-fame").data
+    room["touched"] = time.monotonic()-qa.ROOM_TTL-1
+    create()
+    assert code not in qa.rooms or qa.rooms[code]["game_id"] != room["game_id"]

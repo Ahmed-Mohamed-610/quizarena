@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Flask, g, redirect, render_template, request, session, url_for, abort, jsonify
-from flask_socketio import SocketIO, emit, join_room, leave_room
+from flask_socketio import SocketIO, emit, join_room
 
 from seed_questions import QUESTIONS
 
@@ -31,6 +31,8 @@ app.config.update(
 )
 socketio = SocketIO(app, async_mode="threading", max_http_buffer_size=16 * 1024)
 rooms = {}
+# Every socket has exactly one authorized game scope, independent of the reusable room code.
+socket_scopes = {}
 lock = threading.RLock()
 
 
@@ -103,7 +105,10 @@ def csrf_context():
 def protect_forms():
     if request.method == "POST":
         token = session.get("csrf")
-        if not token or not secrets.compare_digest(token, request.form.get("csrf_token", "")):
+        provided = request.form.get("csrf_token", "")
+        # compare_digest on non-ASCII strings raises TypeError. Compare encoded bytes
+        # instead, so a malformed token is a normal forbidden request, not a 500.
+        if not token or not secrets.compare_digest(token.encode(), provided.encode()):
             abort(403)
 
 
@@ -124,10 +129,31 @@ def headers(response):
     return response
 
 
+def game_channel(room):
+    return f"game:{room['game_id']}"
+
+
+def bind_socket(room, role, token):
+    sid = request.sid
+    scope = (room["game_id"], role, token)
+    old = socket_scopes.get(sid)
+    if old is not None and old != scope:
+        return False
+    socket_scopes[sid] = scope
+    join_room(game_channel(room))
+    return True
+
+
 def prune_rooms():
     now = time.monotonic()
     for code, room in list(rooms.items()):
-        if room["status"] in {"lobby", "finished"} and now - room["touched"] > ROOM_TTL:
+        if room["status"] in {"lobby", "finished", "aborted"} and now - room["touched"] > ROOM_TTL:
+            channel = game_channel(room)
+            socketio.emit("game_error", {"message": "This room has expired. Return home to join a new one."}, to=channel)
+            socketio.close_room(channel)
+            for sid, scope in list(socket_scopes.items()):
+                if scope[0] == room["game_id"]:
+                    del socket_scopes[sid]
             del rooms[code]
 
 
@@ -239,7 +265,7 @@ def hall_of_fame():
 def broadcast_players(code, room):
     if room["status"] == "lobby":
         names = [p["name"] for p in room["players"].values() if p["sids"]]
-        socketio.emit("player_list", {"players": names}, to=code)
+        socketio.emit("player_list", {"players": names}, to=game_channel(room))
 
 
 def question_payload(room):
@@ -260,12 +286,14 @@ def sync_state(room, token=None):
     if phase == "question":
         emit("new_question", question_payload(room))
         if token in room["answers"]:
-            emit("answer_received", {})
+            emit("answer_received", {"index": room["index"] + 1})
     elif phase == "reveal":
         emit("new_question", question_payload(room))
         emit("reveal_answer", room["last_reveal"])
     elif phase == "finished":
         emit("game_over", {"standings": room["standings"]})
+    elif phase == "aborted":
+        emit("game_error", {"message": "The game could not be completed. Return home to start a new room."})
 
 
 def socket_room(data):
@@ -281,8 +309,10 @@ def on_host_join(data):
         code, room = socket_room(data)
         if not room or room["owner"] != session.get("identity"):
             return {"ok": False, "message": "Host access denied."}
+        if not bind_socket(room, "host", session.get("identity")):
+            return {"ok": False, "message": "This connection already belongs to another room."}
         room["host_sids"].add(request.sid)
-        join_room(code)
+        room["touched"] = time.monotonic()
         sync_state(room)
         return {"ok": True}
 
@@ -294,8 +324,10 @@ def on_player_join(data):
         token = session.get("identity")
         if not room or token not in room["players"]:
             return {"ok": False, "message": "Player access denied. Rejoin from home."}
+        if not bind_socket(room, "player", token):
+            return {"ok": False, "message": "This connection already belongs to another room."}
         room["players"][token]["sids"].add(request.sid)
-        join_room(code)
+        room["touched"] = time.monotonic()
         broadcast_players(code, room)
         sync_state(room, token)
         return {"ok": True}
@@ -311,35 +343,63 @@ def on_start_game(data):
             return {"ok": False, "message": "Game already started."}
         if not any(p["sids"] for p in room["players"].values()):
             return {"ok": False, "message": "At least one connected player is required."}
-        room["status"] = "running"
-        get_db().execute("UPDATE games SET status='running' WHERE id=?", (room["game_id"],))
-        get_db().commit()
-        socketio.start_background_task(run_game, code)
+        try:
+            with get_db() as db:
+                db.execute("UPDATE games SET status='running' WHERE id=?", (room["game_id"],))
+            room["status"] = "running"
+            socketio.start_background_task(run_game, code)
+        except Exception:
+            app.logger.exception("Could not start game %s", room["game_id"])
+            abort_game(room)
+            return {"ok": False, "message": "Could not start this game. Return home and try again."}
         return {"ok": True}
+
+
+def abort_game(room):
+    """Never leave a failed game in a running state or publish partial results."""
+    room["status"] = room["phase"] = "aborted"
+    room["touched"] = time.monotonic()
+    try:
+        db = get_db()
+        db.rollback()
+        with db:
+            db.execute("UPDATE games SET status='aborted' WHERE id=?", (room["game_id"],))
+    except sqlite3.Error:
+        # Even if storage is unavailable, the live room must end. On restart, unfinished
+        # database games are not eligible for the Hall of Fame.
+        app.logger.exception("Could not record abort for game %s", room["game_id"])
+    socketio.emit("game_error", {"message": "The game could not be completed. Return home to start a new room."}, to=game_channel(room))
 
 
 def run_game(code):
     with app.app_context():
         room = rooms[code]
-        for idx in range(len(room["questions"])):
+        channel = game_channel(room)
+        try:
+            for idx in range(len(room["questions"])):
+                with lock:
+                    room["index"] = idx
+                    room["answers"] = {}
+                    room["phase"] = "question"
+                    room["started"] = time.monotonic()
+                    room["deadline"] = room["started"] + QUESTION_TIME
+                    socketio.emit("new_question", question_payload(room), to=channel)
+                socketio.sleep(QUESTION_TIME)
+                with lock:
+                    reveal_and_score(code, room)
+                socketio.sleep(REVEAL_TIME)
             with lock:
-                room["index"] = idx
-                room["answers"] = {}
-                room["phase"] = "question"
-                room["started"] = time.monotonic()
-                room["deadline"] = room["started"] + QUESTION_TIME
-                socketio.emit("new_question", question_payload(room), to=code)
-            socketio.sleep(QUESTION_TIME)
+                # Publish final standings only after the durable finish succeeds.
+                with get_db() as db:
+                    db.execute("UPDATE games SET status='finished' WHERE id=?", (room["game_id"],))
+                room["status"] = room["phase"] = "finished"
+                room["touched"] = time.monotonic()
+                room["standings"] = standings(room)
+                socketio.emit("game_over", {"standings": room["standings"]}, to=channel)
+        except Exception:
+            app.logger.exception("Game %s ended unexpectedly", room["game_id"])
             with lock:
-                reveal_and_score(code, room)
-            socketio.sleep(REVEAL_TIME)
-        with lock:
-            room["status"] = room["phase"] = "finished"
-            room["touched"] = time.monotonic()
-            room["standings"] = standings(room)
-            get_db().execute("UPDATE games SET status='finished' WHERE id=?", (room["game_id"],))
-            get_db().commit()
-            socketio.emit("game_over", {"standings": room["standings"]}, to=code)
+                abort_game(room)
 
 
 @socketio.on("submit_answer")
@@ -358,9 +418,12 @@ def on_submit_answer(data):
         if option not in ("a", "b", "c", "d"):
             return {"ok": False, "message": "Invalid answer."}
         if token in room["answers"]:
+            emit("answer_received", {"index": room["index"] + 1})
             return {"ok": False, "message": "Answer already received."}
         room["answers"][token] = {"option": option, "elapsed": now - room["started"]}
-        emit("answer_received", {})
+        # Keep another tab belonging to the same participant in sync immediately.
+        for sid in room["players"][token]["sids"]:
+            socketio.emit("answer_received", {"index": room["index"] + 1}, to=sid)
         return {"ok": True}
 
 
@@ -374,38 +437,53 @@ def standings(room):
 def reveal_and_score(code, room):
     if room["phase"] != "question":
         return
-    room["phase"] = "reveal"
     q = room["questions"][room["index"]]
     correct = q["correct_option"]
-    results = []
-    db = get_db()
-    for token, player in room["players"].items():
-        ans = room["answers"].get(token)
-        is_correct = bool(ans and ans["option"] == correct)
-        points = int(100 + 900 * max(0, 1 - ans["elapsed"] / QUESTION_TIME)) if is_correct else 0
-        player["score"] += points
-        db.execute("""INSERT INTO answers(game_id,player_id,question_id,selected_option,is_correct,points_earned)
-            VALUES (?,?,?,?,?,?)""", (
-            room["game_id"], player["id"], q["id"], ans["option"] if ans else None, int(is_correct), points,
-        ))
-        db.execute("UPDATE players SET score=? WHERE id=?", (player["score"], player["id"]))
-        results.append({"name": player["name"], "score": player["score"], "gained": points, "correct": is_correct})
-    db.commit()
+    results, updates = [], []
+    # Calculate without changing memory. Commit all scores/answers in a transaction
+    # so neither memory nor the leaderboard can reflect partial database writes.
+    with get_db() as db:
+        for token, player in room["players"].items():
+            ans = room["answers"].get(token)
+            is_correct = bool(ans and ans["option"] == correct)
+            points = int(100 + 900 * max(0, 1 - ans["elapsed"] / QUESTION_TIME)) if is_correct else 0
+            total = player["score"] + points
+            db.execute("""INSERT INTO answers(game_id,player_id,question_id,selected_option,is_correct,points_earned)
+                VALUES (?,?,?,?,?,?)""", (
+                room["game_id"], player["id"], q["id"], ans["option"] if ans else None, int(is_correct), points,
+            ))
+            db.execute("UPDATE players SET score=? WHERE id=?", (total, player["id"]))
+            updates.append((player, total))
+            results.append({"name": player["name"], "score": total, "gained": points, "correct": is_correct})
+    for player, total in updates:
+        player["score"] = total
+    room["phase"] = "reveal"
     results.sort(key=lambda p: (-p["score"], p["name"].casefold()))
-    room["last_reveal"] = {"correct_option": correct, "leaderboard": results}
-    socketio.emit("reveal_answer", room["last_reveal"], to=code)
+    room["last_reveal"] = {"index": room["index"] + 1, "correct_option": correct, "leaderboard": results}
+    socketio.emit("reveal_answer", room["last_reveal"], to=game_channel(room))
 
 
 @socketio.on("disconnect")
 def on_disconnect(*_args):
     with lock:
         sid = request.sid
+        scope = socket_scopes.pop(sid, None)
+        if scope is None:
+            return
+        game_id, role, token = scope
+        # The code may have been reused: never touch another game's membership.
         for code, room in rooms.items():
-            room["host_sids"].discard(sid)
-            for player in room["players"].values():
-                if sid in player["sids"]:
+            if room["game_id"] != game_id:
+                continue
+            if role == "host":
+                room["host_sids"].discard(sid)
+            else:
+                player = room["players"].get(token)
+                if player:
                     player["sids"].discard(sid)
                     broadcast_players(code, room)
+            room["touched"] = time.monotonic()
+            break
 
 
 if __name__ == "__main__":

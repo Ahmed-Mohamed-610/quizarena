@@ -57,9 +57,10 @@ Configuration: `PORT` (default 5000), `QUIZARENA_HOST` (default loopback), `QUIZ
 - Host-only control, signed browser session identity and form CSRF token.
 - Strict nickname validation, room capacity and membership checks, and same-origin sockets.
 - Authoritative monotonic deadline and question-index validation, with duplicate-answer and repeated-start protection.
-- Retained participant identity and answers during reconnect, including multiple tabs of the same browser.
-- Unique persistent game IDs independent of temporary room codes.
+- Retained participant identity and answers during reconnect, with immediate acknowledgement across multiple tabs for the same participant and bounded acknowledgement timeouts that reconcile state before retrying.
+- Unique persistent game IDs independent of temporary room codes, with isolated socket channels so code reuse cannot leak events to an expired room. Each connection is limited to one authorized game scope.
 - Safe DOM text rendering; no interpolated player HTML.
+- Transactional round persistence: scores in memory and the leaderboard update only after all database writes commit. If persistence fails, the game ends with an explicit recovery screen rather than showing partial results or hanging indefinitely.
 - Responsive keyboard-friendly answer buttons, visible connection status, reduced-motion support and a locally bundled MIT-licensed Socket.IO browser client.
 - Generated database files, secret keys and personal play history are not included in this repository.
 
@@ -70,7 +71,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The isolated test suite checks HTTP routes, CSRF, role checks, registration, malformed messages, duplicate names, room progression, stale/invalid/duplicate answers, reconnection, idempotent scoring and persisted game results. The tests use temporary databases.
+The isolated test suite checks HTTP routes, CSRF, role checks, registration, malformed messages, duplicate names, room progression, stale/invalid/duplicate answers, reconnection, idempotent scoring and persisted game results. The tests use temporary databases and include deliberately injected SQLite write failures to prove a partially written round rolls back, malformed Unicode CSRF tokens, multi-tab acknowledgement, and cross-room/code-reuse isolation.
 
 ## Scope and limitations
 

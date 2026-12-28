@@ -6,28 +6,31 @@ const screens = {
   lobby: byId("screen-lobby"),
   question: byId("screen-question"),
   leaderboard: byId("screen-leaderboard"),
-  final: byId("screen-final"),
+  final: byId("screen-final"), failed: byId("screen-error"),
 };
 let timerInterval, revealTimer;
 let activeQuestion = 0;
 let playerCount = 0;
-let started = false;
+let started = false, joined = false, ended = false;
 function showScreen(name) {
   Object.values(screens).forEach((el) => el.classList.remove("active"));
   screens[name].classList.add("active");
 }
 function error(message = "") { byId("event-error").textContent = message; }
 function status(message) { byId("connection-status").textContent = message; }
-function startButton() { byId("start-btn").disabled = started || !socket.connected || playerCount === 0; }
-socket.on("connect", () => {
-  status("Connected");
-  error();
-  socket.emit("host_join", { room_code: roomCode }, (r) => {
-    if (!r.ok) error(r.message);
+function startButton() { byId("start-btn").disabled = started || ended || !joined || !socket.connected || playerCount === 0; }
+function requestSync() {
+  joined = false; startButton(); status("Syncing…");
+  socket.timeout(4000).emit("host_join", { room_code: roomCode }, (err, r) => {
+    if (err) { status("Sync timed out"); error("Refresh this page to reconnect."); return; }
+    if (!r.ok) { status("Room unavailable"); error(r.message); return; }
+    joined = true;
+    if (!ended) status("Connected");
     startButton();
   });
-});
-socket.on("disconnect", () => { status("Reconnecting…"); startButton(); });
+}
+socket.on("connect", () => { error(); requestSync(); });
+socket.on("disconnect", () => { joined = false; status("Reconnecting…"); startButton(); });
 socket.on("connect_error", () => status("Connection unavailable"));
 byId("copy-code").addEventListener("click", async () => {
   try { await navigator.clipboard.writeText(roomCode); byId("copy-code").textContent = "Room code copied"; }
@@ -37,11 +40,13 @@ byId("start-btn").addEventListener("click", () => {
   if (started) return;
   started = true;
   startButton();
-  socket.emit("start_game", { room_code: roomCode }, (r) => {
+  socket.timeout(4000).emit("start_game", { room_code: roomCode }, (err, r) => {
+    if (err) { requestSync(); return; }
     if (!r.ok) { error(r.message); started = false; startButton(); }
   });
 });
 socket.on("player_list", (data) => {
+  if (!ended && activeQuestion === 0) started = false;
   const list = byId("player-list");
   list.replaceChildren();
   data.players.forEach((name) => {
@@ -80,6 +85,7 @@ socket.on("new_question", (q) => {
   timerInterval = setInterval(tick, 100);
 });
 socket.on("reveal_answer", (data) => {
+  if (data.index !== activeQuestion || ended) return;
   clearInterval(timerInterval);
   const current = activeQuestion;
   for (const key of "abcd") byId("opt-" + key).classList.add(key === data.correct_option ? "correct" : "wrong");
@@ -106,6 +112,7 @@ function renderLeaderboard(list) {
   });
 }
 socket.on("game_over", (data) => {
+  ended = true;
   clearTimeout(revealTimer); clearInterval(timerInterval);
   showScreen("final");
   const slotForRank = ["podium-1", "podium-2", "podium-3"];
@@ -114,5 +121,10 @@ socket.on("game_over", (data) => {
     slot.querySelector(".podium-name").textContent = p ? p.name : "—";
     slot.querySelector(".podium-score").textContent = p ? p.score : "—";
   });
+});
+socket.on("game_error", (data) => {
+  ended = true; clearTimeout(revealTimer); clearInterval(timerInterval);
+  byId("game-error-message").textContent = data.message;
+  status("Room ended"); startButton(); showScreen("failed");
 });
 socket.connect();
